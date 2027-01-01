@@ -77,6 +77,12 @@ void sendSysEx(uint8_t command, const uint8_t *data, uint8_t length) {
     MidiUSB.flush();
 }
 
+/** Switches the effect behind a note or control change on or off. */
+void sendEffect(const Assignment &a, bool on) {
+    if (a.type == CONTROL) sendEvent(0xB0, 0, a.number, on ? 127 : 0);
+    else sendEvent(on ? 0x90 : 0x80, 0, a.number, on ? 127 : 0);
+}
+
 void sendConfig() {
     uint8_t data[2 + sizeof(assignments)] = {PROTOCOL, page};
     memcpy(data + 2, assignments, sizeof(assignments));
@@ -95,8 +101,10 @@ void handleSysEx(const uint8_t *m, uint8_t length) {
     } else if (m[4] == ASSIGN && args == 4) {
         if (arg[0] >= PAGES || arg[1] >= SWITCHES || arg[2] >= TYPES) return;
         if (arg[2] == RIFFWS && arg[3] >= RIFFWS_ACTIONS) return;
-        assignments[arg[0]][arg[1]] = {arg[2], arg[3]};
+        Assignment &a = assignments[arg[0]][arg[1]];
+        if (bitRead(active[arg[0]], arg[1])) sendEffect(a, false);  // otherwise the old effect would stay on
         bitClear(active[arg[0]], arg[1]);
+        a = {arg[2], arg[3]};
         EEPROM.put(EEPROM_MAP, assignments);  // only writes bytes that changed
         sendConfig();
     } else if (m[4] == STATE && args == 2 && arg[0] < RIFFWS_ACTIONS) {
@@ -141,9 +149,7 @@ void tap(uint8_t n) {
         case NOTE:
         case CONTROL: {
             active[page] ^= 1 << n;
-            const bool on = bitRead(active[page], n);
-            if (a.type == CONTROL) sendEvent(0xB0, 0, a.number, on ? 127 : 0);
-            else sendEvent(on ? 0x90 : 0x80, 0, a.number, on ? 127 : 0);
+            sendEffect(a, bitRead(active[page], n));
             break;
         }
     }

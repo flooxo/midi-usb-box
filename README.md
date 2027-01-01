@@ -2,10 +2,41 @@
 
 ### DIY MIDI Stompbox
 This project is a DIY stompbox with 8 different knobs with each individual leds. The connection between Comupert and the box is done via USB. An Arduino Pro Micro is used, which has an ATmega32U4 chip and can therefore be recognized as a MIDI device. <br />
-The bottom row of the leds is static and shows the current status of button (pressed -> on; not pressed -> off). The top row of leds can be addressed individually. For example, when the first key is pressed, it flashes to mimic a record key. In addition, buttons 3 and 4 are marked as pageUp/pageDown. This means that you can assign several actions to one button by turning the pages, so to speak.
+The bottom row of leds is wired to the switches and only shows their position. The top row is controlled by the firmware and lights up while the function of its switch is active.
 
 ### Usage
-Due to its universal midi connection via USB, it can be used as normal midi device in any application. In my case I'm running it with FL Studio 20 to controll effects for my e-guitar.
+The box works as a normal USB midi device in any application. What each switch does is set in the browser, on the page "Box" of [riffws](https://github.com/flooxo/riffws), and stored in the box itself.
+
+There are two pages with eight switches each. Out of the box they are set to:
+
+| Switch | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| Page 1 (riffws) | start / stop | mute | page back | page forward | loop | slower | restart | next song |
+| Page 2 (midi) | note 48 | note 50 | page back | page forward | note 56 | note 58 | note 60 | note 62 |
+
+After a page change led 1 or 2 blinks briefly to show the new page. Each switch can control riffws, change the page, or send a midi note or control change that toggles between on and off.
+
+### Flashing
+Connect the box via USB and run this with [PlatformIO](https://platformio.org):
+
+```sh
+pio run -t upload
+```
+
+### Protocol
+Notes and control changes are sent on channel 1. riffws actions are sent as control change `102 + action` on channel 16, with the actions 0 start/stop, 1 mute, 2 restart, 3 next song, 4 loop, 5 slower, 6 faster.
+
+Settings use SysEx messages of the form `F0 7D 4D 42 <command> <data> F7`:
+
+| Command | Direction | Data |
+|---|---|---|
+| `01` hello | to box | 1 while the settings page is open, otherwise 0. The box answers with `02` |
+| `02` config | from box | protocol version, current page, then type and number for all 16 assignments |
+| `03` assign | to box | page, switch, type, number. Saves and answers with `02` |
+| `04` state | to box | action, 1 or 0. Controls the led of that riffws action |
+| `05` tapped | from box | page, switch, new page. Only while the settings page is open |
+
+Types: 0 none, 1 page back, 2 page forward, 3 riffws action, 4 note, 5 control change.
 
 ### Compontents
  * Arduino Pro Micro (x1)

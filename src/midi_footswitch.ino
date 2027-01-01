@@ -1,250 +1,198 @@
 /**
- * @file midi_footswitch.ino
- * @author Florian Grabmeier (https://github.com/flooxo/midi-usb-box)
- * @brief
- * @version 0.1
- * @date 2022-01-30
+ * MIDI stompbox: eight footswitches, two pages, configurable from the browser.
+ * https://github.com/flooxo/midi-usb-box
  *
- * @copyright Copyright (c) 2022
- *
+ * The switches latch electrically: every stomp flips the contact.
+ * So each change counts as one stomp, no matter in which direction.
+ * The protocol spoken with the web app is described in the README.
  */
-
-#include "MIDIUSB.h"
 #include <Bounce2.h>
+#include <EEPROM.h>
+#include "MIDIUSB.h"
 
-//---------------------| attributes |---------------------//
-// buttons
-Bounce2::Button button1 = Bounce2::Button();
-Bounce2::Button button2 = Bounce2::Button();
-Bounce2::Button button3 = Bounce2::Button();
-Bounce2::Button button4 = Bounce2::Button();
-Bounce2::Button button5 = Bounce2::Button();
-Bounce2::Button button6 = Bounce2::Button();
-Bounce2::Button button7 = Bounce2::Button();
-Bounce2::Button button8 = Bounce2::Button();
+const uint8_t SWITCHES = 8, PAGES = 2, LEDS = 4;
+const uint8_t SWITCH_PIN[SWITCHES] = {9, 2, 3, 4, 5, 6, 7, 8};
+const uint8_t LED_PIN[LEDS] = {10, 16, 14, 15};  // only the top row can be controlled
 
-// leds
-uint8_t ledPin[] = {10, 16, 14, 15};
-uint8_t ledState[] = {LOW, LOW, LOW, LOW};
-bool ledChanged[] = {false, false, false, false};
+enum Type : uint8_t { NONE, PREV_PAGE, NEXT_PAGE, RIFFWS, NOTE, CONTROL, TYPES };
+struct Assignment { uint8_t type, number; };
 
-// delay
-uint32_t interval[] = {500, 250, 100, 1000}; // ms
-unsigned long previousMillis[] = {0, 0, 0, 0};
+const Assignment DEFAULTS[PAGES][SWITCHES] = {
+    {{RIFFWS, 0}, {RIFFWS, 1}, {PREV_PAGE, 0}, {NEXT_PAGE, 0}, {RIFFWS, 4}, {RIFFWS, 5}, {RIFFWS, 2}, {RIFFWS, 3}},
+    {{NOTE, 48}, {NOTE, 50}, {PREV_PAGE, 0}, {NEXT_PAGE, 0}, {NOTE, 56}, {NOTE, 58}, {NOTE, 60}, {NOTE, 62}},
+};
 
-//--------------------| MIDI-signal |--------------------//
-void noteOn(byte channel, byte pitch, byte velocity) {
-    midiEventPacket_t noteOn = {0x09, 0x90 | channel, pitch, velocity};
-    MidiUSB.sendMIDI(noteOn);
+// riffws actions are sent as control change 102 to 108 on channel 16
+const uint8_t RIFFWS_CHANNEL = 15, RIFFWS_CC = 102, RIFFWS_ACTIONS = 7;
+
+// SysEx: F0 7D 'M' 'B' <command> ... F7
+enum Command : uint8_t { HELLO = 1, CONFIG, ASSIGN, STATE, TAPPED };
+const uint8_t PROTOCOL = 1;
+
+const int EEPROM_MARK = 0, EEPROM_MAP = 1;
+const uint8_t MARK = 0xB1;
+const unsigned long PAGE_BLINK_MS = 600;
+
+Bounce switches[SWITCHES];
+Assignment assignments[PAGES][SWITCHES];
+uint8_t page = 0;
+uint8_t active[PAGES] = {0, 0};  // one bit per switch: effect on or off
+uint8_t riffwsState = 0;         // one bit per riffws action, reported by riffws
+bool editing = false;            // settings page is open and wants to see stomps
+unsigned long pageChangedAt = 0;
+bool showPage = true;
+
+//--------------------| storage |--------------------//
+void loadAssignments() {
+    if (EEPROM.read(EEPROM_MARK) == MARK) {
+        EEPROM.get(EEPROM_MAP, assignments);
+        return;
+    }
+    memcpy(assignments, DEFAULTS, sizeof(assignments));
+    EEPROM.put(EEPROM_MAP, assignments);
+    EEPROM.update(EEPROM_MARK, MARK);
 }
 
-void noteOff(byte channel, byte pitch, byte velocity) {
-    midiEventPacket_t noteOff = {0x08, 0x80 | channel, pitch, velocity};
-    MidiUSB.sendMIDI(noteOff);
-}
-
-void controlChange(byte channel, byte control, byte value) {
-    midiEventPacket_t event = {0x0B, 0xB0 | channel, control, value};
+//--------------------| MIDI out |--------------------//
+void sendEvent(uint8_t status, uint8_t channel, uint8_t a, uint8_t b) {
+    midiEventPacket_t event = {(uint8_t)(status >> 4), (uint8_t)(status | channel), a, b};
     MidiUSB.sendMIDI(event);
+    MidiUSB.flush();
 }
 
-//-------------------| initalisation |-------------------//
-void setup() {
-    delay(2000);
-    Serial.begin(115200);
-    Serial.println("Booting....");
-
-    setupButtons();
-    setupLeds();
-
-    Serial.println("Boot finished!");
-}
-
-void setupButtons() {
-    button1.attach(9, INPUT_PULLUP);
-    button1.interval(5);
-
-    button2.attach(2, INPUT_PULLUP);
-    button2.interval(5);
-
-    button3.attach(3, INPUT_PULLUP);
-    button3.interval(5);
-
-    button4.attach(4, INPUT_PULLUP);
-    button4.interval(5);
-
-    button5.attach(5, INPUT_PULLUP);
-    button5.interval(5);
-
-    button6.attach(6, INPUT_PULLUP);
-    button6.interval(5);
-
-    button7.attach(7, INPUT_PULLUP);
-    button7.interval(5);
-
-    button8.attach(8, INPUT_PULLUP);
-    button8.interval(5);
-}
-
-void setupLeds() {
-    for (int i = 0; i < sizeof(ledPin) / sizeof(ledPin[0]); i++) {
-        pinMode(ledPin[i], OUTPUT);
-        digitalWrite(ledPin[i], ledState[i]);
+/** Wraps header, data and end byte into USB MIDI packets of three bytes each. */
+void sendSysEx(uint8_t command, const uint8_t *data, uint8_t length) {
+    const uint8_t head[] = {0xF0, 0x7D, 'M', 'B', command};
+    const uint8_t total = sizeof(head) + length + 1;
+    uint8_t part[3], filled = 0;
+    for (uint8_t i = 0; i < total; i++) {
+        part[filled++] = i < sizeof(head) ? head[i] : i < total - 1 ? data[i - sizeof(head)] : 0xF7;
+        const bool last = i == total - 1;
+        if (filled < 3 && !last) continue;
+        midiEventPacket_t packet = {(uint8_t)(last ? 4 + filled : 4), part[0],
+                                    (uint8_t)(filled > 1 ? part[1] : 0), (uint8_t)(filled > 2 ? part[2] : 0)};
+        MidiUSB.sendMIDI(packet);
+        filled = 0;
     }
-
-    // boot animation
-    digitalWrite(ledPin[0], HIGH);
-    digitalWrite(ledPin[3], HIGH);
-    delay(300);
-    digitalWrite(ledPin[1], HIGH);
-    digitalWrite(ledPin[2], HIGH);
-    delay(300);
-    digitalWrite(ledPin[0], LOW);
-    digitalWrite(ledPin[1], LOW);
-    digitalWrite(ledPin[2], LOW);
-    digitalWrite(ledPin[3], LOW);
+    MidiUSB.flush();
 }
 
-//------------------------| main |------------------------//
-void loop() {
-    updateButtons();
-    updateLeds();
+/** Switches the effect behind a note or control change on or off. */
+void sendEffect(const Assignment &a, bool on) {
+    if (a.type == CONTROL) sendEvent(0xB0, 0, a.number, on ? 127 : 0);
+    else sendEvent(on ? 0x90 : 0x80, 0, a.number, on ? 127 : 0);
 }
 
-//------------------------| LEDs |------------------------//
+void sendConfig() {
+    uint8_t data[2 + sizeof(assignments)] = {PROTOCOL, page};
+    memcpy(data + 2, assignments, sizeof(assignments));
+    sendSysEx(CONFIG, data, sizeof(data));
+}
+
+//--------------------| MIDI in |--------------------//
+void handleSysEx(const uint8_t *m, uint8_t length) {
+    if (length < 6 || m[0] != 0xF0 || m[1] != 0x7D || m[2] != 'M' || m[3] != 'B') return;
+    const uint8_t *arg = m + 5;
+    const uint8_t args = length - 6;
+
+    if (m[4] == HELLO && args == 1) {
+        editing = arg[0];
+        sendConfig();
+    } else if (m[4] == ASSIGN && args == 4) {
+        if (arg[0] >= PAGES || arg[1] >= SWITCHES || arg[2] >= TYPES) return;
+        if (arg[2] == RIFFWS && arg[3] >= RIFFWS_ACTIONS) return;
+        Assignment &a = assignments[arg[0]][arg[1]];
+        if (bitRead(active[arg[0]], arg[1])) sendEffect(a, false);  // otherwise the old effect would stay on
+        bitClear(active[arg[0]], arg[1]);
+        a = {arg[2], arg[3]};
+        EEPROM.put(EEPROM_MAP, assignments);  // only writes bytes that changed
+        sendConfig();
+    } else if (m[4] == STATE && args == 2 && arg[0] < RIFFWS_ACTIONS) {
+        bitWrite(riffwsState, arg[0], arg[1] ? 1 : 0);
+    }
+}
+
+void receive() {
+    static uint8_t message[16], length = 0;
+    for (;;) {
+        const midiEventPacket_t packet = MidiUSB.read();
+        const uint8_t code = packet.header & 0x0F;
+        if (packet.header == 0) return;
+        if (code < 4 || code > 7) continue;  // not SysEx
+        const uint8_t bytes[3] = {packet.byte1, packet.byte2, packet.byte3};
+        const uint8_t count = code == 4 ? 3 : code - 4;
+        for (uint8_t i = 0; i < count; i++) {
+            if (bytes[i] == 0xF0) length = 0;
+            if (length < sizeof(message)) message[length] = bytes[i];
+            if (length < 255) length++;
+        }
+        if (code == 4) continue;
+        if (length <= sizeof(message)) handleSysEx(message, length);
+        length = 0;
+    }
+}
+
+//--------------------| switches |--------------------//
+void changePage(int8_t step) {
+    page = (page + PAGES + step) % PAGES;
+    pageChangedAt = millis();
+    showPage = true;
+}
+
+void tap(uint8_t n) {
+    const uint8_t tappedPage = page;
+    const Assignment a = assignments[page][n];
+    switch (a.type) {
+        case PREV_PAGE: changePage(-1); break;
+        case NEXT_PAGE: changePage(1); break;
+        case RIFFWS: sendEvent(0xB0, RIFFWS_CHANNEL, RIFFWS_CC + a.number, 127); break;
+        case NOTE:
+        case CONTROL: {
+            active[page] ^= 1 << n;
+            sendEffect(a, bitRead(active[page], n));
+            break;
+        }
+    }
+    if (editing) {
+        const uint8_t data[] = {tappedPage, n, page};
+        sendSysEx(TAPPED, data, sizeof(data));
+    }
+}
+
+//--------------------| LEDs |--------------------//
+bool ledFor(uint8_t n) {
+    const Assignment a = assignments[page][n];
+    if (a.type == RIFFWS) return bitRead(riffwsState, a.number);
+    return (a.type == NOTE || a.type == CONTROL) && bitRead(active[page], n);
+}
+
 void updateLeds() {
-    for (int i = 0; i < sizeof(ledPin) / sizeof(ledPin[0]); i++) {
-        unsigned long currentMillis = millis();
-        if (ledChanged[i] && currentMillis - previousMillis[i] >= interval[i]) {
-            previousMillis[i] = currentMillis;
-            if (ledState[i] == LOW) {
-                ledState[i] = HIGH;
-            } else {
-                ledState[i] = LOW;
-            }
-            digitalWrite(ledPin[i], ledState[i]);
-        } else if (!ledChanged[i]) {
-            ledState[i] = LOW;
-            digitalWrite(ledPin[i], ledState[i]);
-        }
+    const unsigned long elapsed = millis() - pageChangedAt;
+    if (elapsed >= PAGE_BLINK_MS) showPage = false;
+    for (uint8_t i = 0; i < LEDS; i++) {
+        // After a page change LED 1 or 2 blinks briefly to show the new page
+        const bool on = showPage ? i == page && (elapsed / 100) % 2 == 0 : ledFor(i);
+        digitalWrite(LED_PIN[i], on);
     }
 }
 
-//----------------------| buttons |----------------------//
-void updateButtons() {
-    if (button1.update()) {
-        ledChanged[0] = !ledChanged[0]; // change to button is pressed or not
-        if (button1.released()) {
-            noteOn(0, 48, 64);
-            MidiUSB.flush();
-        } else if (button1.pressed()) {
-            noteOff(0, 48, 64);
-            MidiUSB.flush();
-        }
+//--------------------| main |--------------------//
+void setup() {
+    for (uint8_t i = 0; i < SWITCHES; i++) pinMode(SWITCH_PIN[i], INPUT_PULLUP);
+    delay(10);  // let the pull-ups settle, so the position at power-up is not taken for a stomp
+    for (uint8_t i = 0; i < SWITCHES; i++) {
+        switches[i].attach(SWITCH_PIN[i], INPUT_PULLUP);
+        switches[i].interval(5);
     }
-
-    if (button2.update()) {
-        ledChanged[1] = !ledChanged[1];
-        if (button2.released()) {
-            noteOn(0, 50, 64);
-            MidiUSB.flush();
-        } else if (button2.pressed()) {
-            noteOff(0, 50, 64);
-            MidiUSB.flush();
-        }
-    }
-
-    if (button3.update()) {
-        if (button3.released()) {
-            pageDownAnimation();
-            // ledChanged[2] = true;
-            // noteOn(0, 52, 64);
-            // MidiUSB.flush();
-        } else if (button3.pressed()) {
-            pageDownAnimation();
-            // ledChanged[2] = false;
-            // noteOff(0, 52, 64);
-            // MidiUSB.flush();
-        }
-    }
-
-    if (button4.update()) {
-        if (button4.released()) {
-            pageUpAnimation();
-            // noteOn(0, 54, 64);
-            // MidiUSB.flush();
-        } else if (button4.pressed()) {
-            pageUpAnimation();
-            // ledChanged[3] = false;
-            // noteOff(0, 54, 64);
-            // MidiUSB.flush();
-        }
-    }
-
-    button5.update();
-    if (button5.released()) {
-        noteOn(0, 56, 64);
-        MidiUSB.flush();
-    } else if (button5.pressed()) {
-        noteOff(0, 56, 64);
-        MidiUSB.flush();
-    }
-
-    button6.update();
-    if (button6.released()) {
-        noteOn(0, 58, 64);
-        MidiUSB.flush();
-    } else if (button6.pressed()) {
-        noteOff(0, 58, 64);
-        MidiUSB.flush();
-    }
-
-    button7.update();
-    if (button7.released()) {
-        noteOn(0, 60, 64);
-        MidiUSB.flush();
-    } else if (button7.pressed()) {
-        noteOff(0, 60, 64);
-        MidiUSB.flush();
-    }
-
-    button8.update();
-    if (button8.released()) {
-        noteOn(0, 62, 64);
-        MidiUSB.flush();
-    } else if (button8.pressed()) {
-        noteOff(0, 62, 64);
-        MidiUSB.flush();
-    }
+    for (uint8_t i = 0; i < LEDS; i++) pinMode(LED_PIN[i], OUTPUT);
+    loadAssignments();
+    pageChangedAt = millis();
 }
 
-// FIX remove delay
-void pageDownAnimation() {
-    for (int i = sizeof(ledPin) / sizeof(ledPin[0]) - 1; i >= 0; i--) {
-        digitalWrite(ledPin[i], LOW);
+void loop() {
+    receive();
+    for (uint8_t i = 0; i < SWITCHES; i++) {
+        if (switches[i].update()) tap(i);
     }
-    delay(250);
-    for (int i = sizeof(ledPin) / sizeof(ledPin[0]) - 1; i >= 0; i--) {
-        digitalWrite(ledPin[i], HIGH);
-        delay(75);
-    }
-    for (int i = sizeof(ledPin) / sizeof(ledPin[0]) - 1; i >= 0; i--) {
-        digitalWrite(ledPin[i], LOW);
-        delay(50);
-    }
-}
-
-void pageUpAnimation() {
-    for (int i = sizeof(ledPin) / sizeof(ledPin[0]) - 1; i >= 0; i--) {
-        digitalWrite(ledPin[i], LOW);
-    }
-    delay(250);
-    for (int i = 0; i < sizeof(ledPin) / sizeof(ledPin[0]); i++) {
-        digitalWrite(ledPin[i], HIGH);
-        delay(75);
-    }
-    for (int i = 0; i < sizeof(ledPin) / sizeof(ledPin[0]); i++) {
-        digitalWrite(ledPin[i], LOW);
-        delay(50);
-    }
+    updateLeds();
 }
